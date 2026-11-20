@@ -522,6 +522,18 @@ func (c *Conn) AnyReachable() bool {
 	return false
 }
 
+// AnyReady reports whether at least one host is ready: reachable, with every
+// expected table, and not lagging.
+func (c *Conn) AnyReady() bool {
+	for _, h := range c.hosts {
+		if _, rdy := h.state(); rdy {
+			return true
+		}
+	}
+
+	return false
+}
+
 // HostStatus is the current health of one ClickHouse host.
 type HostStatus struct {
 	Address   string `json:"address"`

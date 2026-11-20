@@ -19,7 +19,11 @@ package tsdb
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bleemeo/squirreldb/types"
@@ -161,7 +165,9 @@ func TestDrainCycleFenceSkipsTrimOnLostLease(t *testing.T) {
 		return nil
 	}, 10)
 
-	d.drainCycle(ctx)
+	if _, err := d.drainCycle(ctx); err != nil {
+		t.Fatalf("drainCycle: %v (losing the lease is not a failure)", err)
+	}
 
 	// The 5 post-takeover entries must survive: the fence sees a free (not held)
 	// lease and skips the trim. With the old LeaseAcquire fence the free lease would
@@ -169,6 +175,178 @@ func TestDrainCycleFenceSkipsTrimOnLostLease(t *testing.T) {
 	if n, _ := w.Len(ctx); n != 5 {
 		t.Fatalf("WAL length after fenced drainCycle = %d, want 5 (post-takeover entries preserved)", n)
 	}
+}
+
+func TestDrainRetryBackoff(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		failures int
+		want     time.Duration
+	}{
+		{0, 0},
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{3, 4 * time.Second},
+		{5, 16 * time.Second},
+		{6, drainMaxRetryBackoff},
+		{1000, drainMaxRetryBackoff}, // must not overflow
+	}
+
+	for _, tc := range cases {
+		if got := drainRetryBackoff(tc.failures); got != tc.want {
+			t.Errorf("drainRetryBackoff(%d) = %s, want %s", tc.failures, got, tc.want)
+		}
+	}
+}
+
+// attemptRecorder records when the drainer's write func is called, relative to
+// start (synctest fake time).
+type attemptRecorder struct {
+	mu    sync.Mutex
+	start time.Time
+	at    []time.Duration
+}
+
+func (r *attemptRecorder) record() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.at = append(r.at, time.Since(r.start))
+}
+
+func (r *attemptRecorder) get() []time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return append([]time.Duration(nil), r.at...)
+}
+
+// startDrainer runs d.run in the background and returns a function that stops it
+// and waits for it to return.
+func startDrainer(d *walDrainer) func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		d.run(ctx)
+	}()
+
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// TestDrainerBacksOffOnWriteError verifies that a failing ClickHouse write is
+// retried with an exponential backoff instead of on every poll: each attempt
+// re-reads and decodes the WAL, which burns CPU while ClickHouse is down.
+func TestDrainerBacksOffOnWriteError(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		w := &walStore{client: newMemWALClient(), key: "wal"}
+		fillWAL(t, w, 10)
+
+		rec := &attemptRecorder{start: time.Now()}
+
+		d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+			rec.record()
+
+			return errors.New("clickhouse unreachable")
+		}, 100)
+
+		stop := startDrainer(d)
+
+		time.Sleep(time.Minute)
+		stop()
+
+		attempts := rec.get()
+
+		// The first attempt is on the first poll, then the delay doubles on each
+		// failure (1s, 2s, 4s, 8s, 16s); the next one (capped at 30s) is past 1 minute.
+		want := []int{1, 2, 4, 8, 16, 32}
+		if len(attempts) != len(want) {
+			t.Fatalf("write attempts at %v, want at %v seconds", attempts, want)
+		}
+
+		for i, at := range attempts {
+			if at != time.Duration(want[i])*time.Second {
+				t.Fatalf("write attempts at %v, want at %v seconds", attempts, want)
+			}
+		}
+
+		if n, _ := w.Len(context.Background()); n != 10 {
+			t.Fatalf("WAL length = %d, want 10 (nothing trimmed on failure)", n)
+		}
+	})
+}
+
+// TestDrainerPausesWhileUnreachable verifies the drainer doesn't touch the WAL
+// while no ClickHouse host is reachable, and drains right away (not after the
+// pending backoff) once a host is reachable again.
+func TestDrainerPausesWhileUnreachable(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		w := &walStore{client: newMemWALClient(), key: "wal"}
+		fillWAL(t, w, 10)
+
+		rec := &attemptRecorder{start: time.Now()}
+
+		var reachable, healthy atomic.Bool
+
+		reachable.Store(true)
+
+		d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+			rec.record()
+
+			if !healthy.Load() {
+				return errors.New("clickhouse unreachable")
+			}
+
+			return nil
+		}, 100)
+		d.reachable = reachable.Load
+
+		stop := startDrainer(d)
+		defer stop()
+
+		// Failing writes at 1s, 2s, 4s, 8s and 16s; the next retry is due at 32s.
+		time.Sleep(20*time.Second + time.Second/2)
+
+		if attempts := rec.get(); len(attempts) != 5 {
+			t.Fatalf("write attempts at %v before ClickHouse went unreachable, want 5", attempts)
+		}
+
+		// The health monitor now reports ClickHouse unreachable: no drain at all.
+		reachable.Store(false)
+		time.Sleep(5 * time.Second)
+
+		if attempts := rec.get(); len(attempts) != 5 {
+			t.Fatalf("write attempts at %v while ClickHouse is unreachable, want none after 20s", attempts)
+		}
+
+		// ClickHouse is back (at 25.5s): drained on the next poll (26s), not at 32s.
+		reachable.Store(true)
+		healthy.Store(true)
+		time.Sleep(time.Second)
+
+		if attempts := rec.get(); len(attempts) != 6 || attempts[5] != 26*time.Second {
+			t.Fatalf("write attempts at %v, want a 6th one at 26s once ClickHouse is reachable", attempts)
+		}
+
+		if n, _ := w.Len(ctx); n != 0 {
+			t.Fatalf("WAL length = %d, want 0 (drained once ClickHouse is back)", n)
+		}
+
+		if st := d.state(); !strings.Contains(st.lastErr, "paused") {
+			t.Fatalf("last drainer error = %q, want the unreachable pause recorded", st.lastErr)
+		}
+	})
 }
 
 // TestFinalDrainReleasesLease verifies the lease is free after finalDrain, so a
@@ -220,5 +398,97 @@ func TestFinalDrainReleasesLease(t *testing.T) {
 		d.finalDrain(ctx)
 
 		assertLeaseFree(t, mem, d.leaseKey)
+	})
+}
+
+// TestDrainerRestartsBackoffAfterProgress verifies that a cycle which wrote and
+// trimmed part of the WAL before failing restarts the backoff instead of
+// escalating it: ClickHouse is accepting writes, so a large backlog with
+// occasional insert errors must keep draining every poll, not every 30s.
+func TestDrainerRestartsBackoffAfterProgress(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		w := &walStore{client: newMemWALClient(), key: "wal"}
+		fillWAL(t, w, 10)
+
+		var calls atomic.Int32
+
+		// 2 points per insert; every other insert fails, so each cycle trims one
+		// batch then stops on an error.
+		d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+			if calls.Add(1)%2 == 0 {
+				return errors.New("insert timeout")
+			}
+
+			return nil
+		}, 2)
+
+		stop := startDrainer(d)
+
+		// One batch per poll: 5 cycles (1s..5s) drain the 10 points. With an
+		// escalating backoff the cycles would run at 1, 2, 4, 8s and leave 4 points.
+		time.Sleep(5*time.Second + time.Second/2)
+		stop()
+
+		if n, _ := w.Len(context.Background()); n != 0 {
+			t.Fatalf("WAL length = %d after 5 partially failing cycles, want 0", n)
+		}
+	})
+}
+
+// TestDrainerRetriesWhenHostBecomesReady verifies that the backoff is dropped when
+// a reachable but unready host (e.g. missing table) becomes ready again, so the
+// WAL drains right away instead of after up to drainMaxRetryBackoff.
+func TestDrainerRetriesWhenHostBecomesReady(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		w := &walStore{client: newMemWALClient(), key: "wal"}
+		fillWAL(t, w, 10)
+
+		rec := &attemptRecorder{start: time.Now()}
+
+		var ready, healthy atomic.Bool
+
+		ready.Store(true)
+
+		d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+			rec.record()
+
+			if !healthy.Load() {
+				return errors.New("table datapoint_input does not exist")
+			}
+
+			return nil
+		}, 100)
+		d.reachable = func() bool { return true }
+		d.ready = ready.Load
+
+		stop := startDrainer(d)
+		defer stop()
+
+		// Failing writes at 1s, 2s, 4s, 8s and 16s; the next retry is due at 32s.
+		time.Sleep(20*time.Second + time.Second/2)
+
+		// The host is reported unready (table missing) then ready again at 25.5s.
+		ready.Store(false)
+		time.Sleep(5 * time.Second)
+
+		if attempts := rec.get(); len(attempts) != 5 {
+			t.Fatalf("write attempts at %v, want 5 (still backing off)", attempts)
+		}
+
+		ready.Store(true)
+		healthy.Store(true)
+		time.Sleep(time.Second)
+
+		if attempts := rec.get(); len(attempts) != 6 || attempts[5] != 26*time.Second {
+			t.Fatalf("write attempts at %v, want a 6th one at 26s once the host is ready", attempts)
+		}
+
+		if n, _ := w.Len(context.Background()); n != 0 {
+			t.Fatalf("WAL length = %d, want 0 (drained once the host is ready)", n)
+		}
 	})
 }

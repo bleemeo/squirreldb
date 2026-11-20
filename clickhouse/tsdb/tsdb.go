@@ -222,6 +222,17 @@ func New(ctx context.Context, conn driver.Conn, logger zerolog.Logger, opts Opti
 			logger:     logger.With().Str("component", "wal-drainer").Logger(),
 		}
 
+		// The routing connection knows (from its health monitor) whether any host is
+		// reachable and ready; other driver.Conn implementations (tests) are assumed
+		// reachable and ready.
+		if r, ok := conn.(interface {
+			AnyReachable() bool
+			AnyReady() bool
+		}); ok {
+			c.drainer.reachable = r.AnyReachable
+			c.drainer.ready = r.AnyReady
+		}
+
 		c.wg.Go(func() {
 			c.drainer.run(runCtx)
 		})
