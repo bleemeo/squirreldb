@@ -161,13 +161,77 @@ func TestDrainCycleFenceSkipsTrimOnLostLease(t *testing.T) {
 		return nil
 	}, 10)
 
-	d.drainCycle(ctx)
+	d.drainCycle(ctx, false)
 
 	// The 5 post-takeover entries must survive: the fence sees a free (not held)
 	// lease and skips the trim. With the old LeaseAcquire fence the free lease would
 	// be re-granted and Trim(10) would delete them.
 	if n, _ := w.Len(ctx); n != 5 {
 		t.Fatalf("WAL length after fenced drainCycle = %d, want 5 (post-takeover entries preserved)", n)
+	}
+}
+
+// TestDrainCycleStopsAfterPartialBatch verifies a periodic cycle does not loop
+// on the points appended during its insert: with continuous ingestion that would
+// make one tiny insert per loop instead of one insert per flush delay.
+func TestDrainCycleStopsAfterPartialBatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	w := &walStore{client: newMemWALClient(), key: "wal"}
+	fillWAL(t, w, 10)
+
+	var calls int
+
+	d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+		calls++
+
+		fillWAL(t, w, 2) //nolint:contextcheck // ingestion continues during the insert
+
+		return nil
+	}, 100)
+
+	d.drainCycle(ctx, false)
+
+	if calls != 1 {
+		t.Fatalf("write func called %d times, want 1", calls)
+	}
+
+	if n, _ := w.Len(ctx); n != 2 {
+		t.Fatalf("WAL length = %d, want 2 (points appended during the insert, left for the next cycle)", n)
+	}
+
+	if d.lastDrained.Load() == 0 {
+		t.Fatal("lastDrained not set after catching up")
+	}
+}
+
+// TestDrainCycleContinuesOnFullBatch verifies a periodic cycle keeps inserting
+// while batches are full, so a backlog drains without waiting a flush delay per
+// batch.
+func TestDrainCycleContinuesOnFullBatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	w := &walStore{client: newMemWALClient(), key: "wal"}
+	fillWAL(t, w, 10)
+
+	var sizes []int
+
+	d := newTestDrainer(w, func(_ context.Context, entries []walEntry) error {
+		sizes = append(sizes, len(entries))
+
+		return nil
+	}, 3)
+
+	d.drainCycle(ctx, false)
+
+	if len(sizes) != 4 || sizes[3] != 1 {
+		t.Fatalf("insert sizes = %v, want [3 3 3 1]", sizes)
+	}
+
+	if n, _ := w.Len(ctx); n != 0 {
+		t.Fatalf("WAL length = %d, want 0", n)
 	}
 }
 
