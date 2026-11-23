@@ -52,7 +52,7 @@ type walDrainer struct {
 
 	// The state observed by the loop, read by the status page (see state).
 	leader atomic.Bool
-	// lastDrained is when a drain cycle last emptied the WAL (unix nanoseconds, 0 if never).
+	// lastDrained is when a drain cycle last caught up with the WAL (unix nanoseconds, 0 if never).
 	lastDrained atomic.Int64
 	errMu       sync.Mutex
 	lastErr     string
@@ -162,17 +162,21 @@ func (d *walDrainer) run(ctx context.Context) {
 			continue
 		}
 
-		d.drainCycle(ctx)
+		d.drainCycle(ctx, false)
 
 		lastDrain = time.Now()
 	}
 }
 
-// drainCycle writes the WAL to ClickHouse in maxPoints-sized inserts until it is
-// empty (or leadership/ctx is lost). It refreshes the lease each iteration so a
-// long backlog drain doesn't let it lapse, and fences the trim on still holding the
-// lease so a lost-leadership mid-insert never trims not-yet-persisted entries.
-func (d *walDrainer) drainCycle(ctx context.Context) {
+// drainCycle writes the WAL to ClickHouse in maxPoints-sized inserts (or until
+// leadership/ctx is lost). With untilEmpty it loops until the WAL is empty;
+// otherwise it stops after the first partial batch: under continuous ingestion
+// the WAL is rarely empty, and looping would insert, one tiny part each, the few
+// points appended during the previous insert. It refreshes the lease each
+// iteration so a long backlog drain doesn't let it lapse, and fences the trim on
+// still holding the lease so a lost-leadership mid-insert never trims
+// not-yet-persisted entries.
+func (d *walDrainer) drainCycle(ctx context.Context, untilEmpty bool) {
 	for ctx.Err() == nil {
 		if held, err := d.wal.client.LeaseAcquire(ctx, d.leaseKey, d.owner, d.leaseTTL); err != nil || !held {
 			return
@@ -218,6 +222,12 @@ func (d *walDrainer) drainCycle(ctx context.Context) {
 
 			return
 		}
+
+		if !untilEmpty && len(entries) < d.maxPoints {
+			d.lastDrained.Store(time.Now().UnixNano())
+
+			return // caught up; points appended since wait for the next cycle
+		}
 	}
 }
 
@@ -245,7 +255,7 @@ func (d *walDrainer) finalDrain(ctx context.Context) {
 		d.logger.Info().Int64("points", before).Msg("draining ClickHouse WAL before shutdown")
 	}
 
-	d.drainCycle(ctx)
+	d.drainCycle(ctx, true)
 
 	// Warn if anything remains (drain failed, lost/never held the lease, or the
 	// shutdown deadline hit) — with the in-memory WAL those points are now lost.
