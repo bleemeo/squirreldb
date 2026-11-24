@@ -44,6 +44,9 @@ const (
 // paused because no ClickHouse host is reachable.
 var errClickHouseUnreachable = errors.New("no reachable ClickHouse host, WAL drain paused")
 
+// drainPausedErrMsg is the noteError message of the pause (see clearPauseError).
+const drainPausedErrMsg = "drain WAL"
+
 // drainRetryBackoff returns how long to wait before the next drain attempt after
 // the given number of consecutive failed attempts: drainPollInterval doubled on
 // each failure, capped at drainMaxRetryBackoff.
@@ -85,12 +88,14 @@ type walDrainer struct {
 	// reachable reports whether ClickHouse currently has a reachable host (from the
 	// routing health monitor, so it is cheap). While it returns false the leader
 	// skips draining entirely instead of reading the WAL only to fail the write.
-	// Nil means always reachable.
+	// New always sets it (from Conn); nil, in unit tests only, means always
+	// reachable.
 	reachable func() bool
 	// ready reports whether ClickHouse currently has a ready host (reachable, with
 	// every expected table, not lagging). When it turns true again, the failure the
 	// drainer was backing off from (e.g. a missing table) is likely fixed, so it
-	// retries right away. Nil means always ready.
+	// retries right away. New always sets it (from Conn); nil, in unit tests only,
+	// means always ready.
 	ready func() bool
 
 	metrics *metrics
@@ -136,6 +141,18 @@ func (d *walDrainer) noteError(msg string, err error) {
 	d.lastErrAt = time.Now()
 }
 
+// clearPauseError drops the "WAL drain paused" error once the drain resumes, so
+// the status page doesn't keep reporting a pause that is over. Other errors are
+// kept.
+func (d *walDrainer) clearPauseError() {
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
+
+	if d.lastErr == drainPausedErrMsg+": "+errClickHouseUnreachable.Error() {
+		d.lastErr, d.lastErrAt = "", time.Time{}
+	}
+}
+
 // run is the drainer loop. It returns when ctx is done, releasing the lease if held
 // so another node can take over promptly.
 func (d *walDrainer) run(ctx context.Context) {
@@ -153,6 +170,16 @@ func (d *walDrainer) run(ctx context.Context) {
 		paused bool
 		// wasReady is the ready state seen at the previous leader tick.
 		wasReady = true
+		// recoveryClearsBackoff tells whether the pending backoff may be dropped when
+		// ClickHouse recovers (a host reachable or ready again): true when the last
+		// failed drain ran while no host was ready (the outage explains it), or when
+		// ClickHouse looked healthy since that failure (the outage came later). It is
+		// false right after a failure on a healthy-looking ClickHouse: that failure
+		// can itself cause the outage (routing demotes the host on a connection error
+		// and re-probes it, often ready again within seconds), and dropping the
+		// backoff on that "recovery" would retry an overloaded ClickHouse every few
+		// seconds forever.
+		recoveryClearsBackoff = true
 	)
 
 	// The lease is NOT released here on exit: run only exits during Close, which
@@ -205,24 +232,27 @@ func (d *walDrainer) run(ctx context.Context) {
 			continue
 		}
 
-		// A host just became ready again (e.g. a missing table was restored): retry
-		// now rather than waiting out a backoff of up to drainMaxRetryBackoff.
-		if d.ready != nil {
-			ready := d.ready()
-			if ready && !wasReady {
-				failures, retryAt = 0, time.Time{}
-			}
+		reachable := d.reachable == nil || d.reachable()
+		ready := d.ready == nil || d.ready()
 
-			wasReady = ready
+		// ClickHouse recovered: a host is reachable again after a pause, or ready
+		// again (e.g. a missing table was restored). Retry now rather than waiting
+		// out a backoff of up to drainMaxRetryBackoff, unless the outage may have
+		// been caused by our own failed drain (see recoveryClearsBackoff). The
+		// failure count is kept, so a failure right after recovery still backs off.
+		if ((reachable && paused) || (ready && !wasReady)) && recoveryClearsBackoff {
+			retryAt = time.Time{}
 		}
+
+		wasReady = ready
 
 		// Don't drain while no ClickHouse host is reachable: the cycle would read and
 		// decode up to maxPoints entries from the WAL only to fail at the write.
-		if d.reachable != nil && !d.reachable() {
+		if !reachable {
 			if !paused {
 				d.logger.Warn().Int64("wal_points", walLen).
 					Msg("no reachable ClickHouse host; pausing WAL drain until one is reachable again")
-				d.noteError("drain WAL", errClickHouseUnreachable)
+				d.noteError(drainPausedErrMsg, errClickHouseUnreachable)
 			}
 
 			paused = true
@@ -232,10 +262,13 @@ func (d *walDrainer) run(ctx context.Context) {
 
 		if paused {
 			d.logger.Info().Int64("wal_points", walLen).Msg("ClickHouse reachable again; resuming WAL drain")
+			d.clearPauseError()
 
 			paused = false
-			// A host just came back: retry now rather than waiting out the backoff.
-			failures, retryAt = 0, time.Time{}
+		}
+
+		if ready {
+			recoveryClearsBackoff = true
 		}
 
 		if time.Now().Before(retryAt) {
@@ -253,7 +286,16 @@ func (d *walDrainer) run(ctx context.Context) {
 			continue
 		}
 
-		if trimmed, err := d.drainCycle(ctx); err != nil {
+		trimmed, err := d.drainCycle(ctx)
+		if ctx.Err() != nil {
+			return // shutting down (not a drain failure): Close runs finalDrain next
+		}
+
+		if err != nil {
+			// If a host was ready when this drain started, the outage that may follow
+			// can be caused by this very failure (see recoveryClearsBackoff).
+			recoveryClearsBackoff = !ready
+
 			if trimmed > 0 {
 				// ClickHouse accepted part of the backlog before this error, so it is
 				// working: restart the backoff instead of escalating it, or a large

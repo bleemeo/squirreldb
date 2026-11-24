@@ -168,11 +168,20 @@ type ClickHouseTSDB struct {
 	closed  bool
 }
 
+// Conn is the ClickHouse connection New needs: the driver operations plus the
+// host health kept by the routing health monitor (routing.Conn), which the WAL
+// drainer uses to pause while ClickHouse is down and to retry once it recovers.
+type Conn interface {
+	driver.Conn
+	AnyReachable() bool
+	AnyReady() bool
+}
+
 // New sets up the write path (WAL + drainer) and returns a ready ClickHouseTSDB.
 // The WAL is Redis-backed when Redis is configured (durable, HA) and in-process
 // otherwise (see newWALClient). The ClickHouse connection is owned by the caller
 // (clickhouse/backend) and closed by it; the WAL connection is owned here.
-func New(ctx context.Context, conn driver.Conn, logger zerolog.Logger, opts Options) (*ClickHouseTSDB, error) {
+func New(ctx context.Context, conn Conn, logger zerolog.Logger, opts Options) (*ClickHouseTSDB, error) {
 	flushDelay := opts.WALFlushDelay
 	if flushDelay <= 0 {
 		flushDelay = defaultWALFlushDelay
@@ -218,19 +227,10 @@ func New(ctx context.Context, conn driver.Conn, logger zerolog.Logger, opts Opti
 			soft:       soft,
 			maxPoints:  walInsertMaxPoints,
 			write:      c.drainWrite,
+			reachable:  conn.AnyReachable,
+			ready:      conn.AnyReady,
 			metrics:    c.metrics,
 			logger:     logger.With().Str("component", "wal-drainer").Logger(),
-		}
-
-		// The routing connection knows (from its health monitor) whether any host is
-		// reachable and ready; other driver.Conn implementations (tests) are assumed
-		// reachable and ready.
-		if r, ok := conn.(interface {
-			AnyReachable() bool
-			AnyReady() bool
-		}); ok {
-			c.drainer.reachable = r.AnyReachable
-			c.drainer.ready = r.AnyReady
 		}
 
 		c.wg.Go(func() {

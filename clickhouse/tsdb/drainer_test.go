@@ -19,6 +19,7 @@ package tsdb
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -330,6 +331,10 @@ func TestDrainerPausesWhileUnreachable(t *testing.T) {
 			t.Fatalf("write attempts at %v while ClickHouse is unreachable, want none after 20s", attempts)
 		}
 
+		if st := d.state(); !strings.Contains(st.lastErr, "paused") {
+			t.Fatalf("last drainer error = %q while unreachable, want the pause recorded", st.lastErr)
+		}
+
 		// ClickHouse is back (at 25.5s): drained on the next poll (26s), not at 32s.
 		reachable.Store(true)
 		healthy.Store(true)
@@ -343,8 +348,8 @@ func TestDrainerPausesWhileUnreachable(t *testing.T) {
 			t.Fatalf("WAL length = %d, want 0 (drained once ClickHouse is back)", n)
 		}
 
-		if st := d.state(); !strings.Contains(st.lastErr, "paused") {
-			t.Fatalf("last drainer error = %q, want the unreachable pause recorded", st.lastErr)
+		if st := d.state(); st.lastErr != "" {
+			t.Fatalf("last drainer error = %q after the drain resumed, want the pause cleared", st.lastErr)
 		}
 	})
 }
@@ -485,6 +490,108 @@ func TestDrainerRetriesWhenHostBecomesReady(t *testing.T) {
 
 		if attempts := rec.get(); len(attempts) != 6 || attempts[5] != 26*time.Second {
 			t.Fatalf("write attempts at %v, want a 6th one at 26s once the host is ready", attempts)
+		}
+
+		if n, _ := w.Len(context.Background()); n != 0 {
+			t.Fatalf("WAL length = %d, want 0 (drained once the host is ready)", n)
+		}
+	})
+}
+
+// TestDrainerKeepsBackoffWhenItsFailureCausesOutage verifies that the "recovery"
+// following an outage caused by the drain's own failure doesn't clear the
+// backoff. Routing demotes a host on a connection-level insert error (e.g. a read
+// timeout on an overloaded ClickHouse) and re-probes it; the ping succeeds, so
+// the host is reachable and ready again a moment later. Clearing the backoff on
+// that would retry the full batch every couple of seconds forever.
+func TestDrainerKeepsBackoffWhenItsFailureCausesOutage(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		w := &walStore{client: newMemWALClient(), key: "wal"}
+		fillWAL(t, w, 10)
+
+		rec := &attemptRecorder{start: time.Now()}
+
+		var reachable, ready atomic.Bool
+
+		reachable.Store(true)
+		ready.Store(true)
+
+		d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+			rec.record()
+
+			// Routing demotes the host, and its re-probe restores it 1.5s later.
+			reachable.Store(false)
+			ready.Store(false)
+			time.AfterFunc(1500*time.Millisecond, func() {
+				reachable.Store(true)
+				ready.Store(true)
+			})
+
+			return errors.New("read: i/o timeout")
+		}, 100)
+		d.reachable = reachable.Load
+		d.ready = ready.Load
+
+		stop := startDrainer(d)
+
+		time.Sleep(40 * time.Second)
+		stop()
+
+		// The backoff still grows: 1s, 2s, 4s, 8s, 16s after each failure (a retry
+		// due while the host is demoted runs once it is back). Clearing the backoff
+		// on each recovery would retry every 2s.
+		want := []time.Duration{
+			1 * time.Second, 3 * time.Second, 5 * time.Second,
+			9 * time.Second, 17 * time.Second, 33 * time.Second,
+		}
+
+		if attempts := rec.get(); !slices.Equal(attempts, want) {
+			t.Fatalf("write attempts at %v, want them at %v", attempts, want)
+		}
+	})
+}
+
+// TestDrainerRetriesWhenUnreadyHostBecomesReady verifies that failures while no
+// host is ready (e.g. a missing table, before and during the failures) are
+// retried right away once a host is ready again.
+func TestDrainerRetriesWhenUnreadyHostBecomesReady(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		w := &walStore{client: newMemWALClient(), key: "wal"}
+		fillWAL(t, w, 10)
+
+		rec := &attemptRecorder{start: time.Now()}
+
+		var ready, healthy atomic.Bool
+
+		d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+			rec.record()
+
+			if !healthy.Load() {
+				return errors.New("table datapoint_input does not exist")
+			}
+
+			return nil
+		}, 100)
+		d.reachable = func() bool { return true }
+		d.ready = ready.Load
+
+		stop := startDrainer(d)
+		defer stop()
+
+		// Failing writes at 1s, 2s, 4s, 8s and 16s, all while the host is unready;
+		// the next retry is due at 32s.
+		time.Sleep(20*time.Second + time.Second/2)
+
+		ready.Store(true)
+		healthy.Store(true)
+		time.Sleep(time.Second)
+
+		if attempts := rec.get(); len(attempts) != 6 || attempts[5] != 21*time.Second {
+			t.Fatalf("write attempts at %v, want a 6th one at 21s once the host is ready", attempts)
 		}
 
 		if n, _ := w.Len(context.Background()); n != 0 {
