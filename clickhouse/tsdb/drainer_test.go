@@ -166,7 +166,7 @@ func TestDrainCycleFenceSkipsTrimOnLostLease(t *testing.T) {
 		return nil
 	}, 10)
 
-	if _, err := d.drainCycle(ctx); err != nil {
+	if _, err := d.drainCycle(ctx, false); err != nil {
 		t.Fatalf("drainCycle: %v (losing the lease is not a failure)", err)
 	}
 
@@ -352,6 +352,74 @@ func TestDrainerPausesWhileUnreachable(t *testing.T) {
 			t.Fatalf("last drainer error = %q after the drain resumed, want the pause cleared", st.lastErr)
 		}
 	})
+}
+
+// TestDrainCycleStopsAfterPartialBatch verifies a periodic cycle does not loop
+// on the points appended during its insert: with continuous ingestion that would
+// make one tiny insert per loop instead of one insert per flush delay.
+func TestDrainCycleStopsAfterPartialBatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	w := &walStore{client: newMemWALClient(), key: "wal"}
+	fillWAL(t, w, 10)
+
+	var calls int
+
+	d := newTestDrainer(w, func(_ context.Context, _ []walEntry) error {
+		calls++
+
+		fillWAL(t, w, 2) //nolint:contextcheck // ingestion continues during the insert
+
+		return nil
+	}, 100)
+
+	if trimmed, err := d.drainCycle(ctx, false); err != nil || trimmed != 10 {
+		t.Fatalf("drainCycle = %d, %v, want 10, nil", trimmed, err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("write func called %d times, want 1", calls)
+	}
+
+	if n, _ := w.Len(ctx); n != 2 {
+		t.Fatalf("WAL length = %d, want 2 (points appended during the insert, left for the next cycle)", n)
+	}
+
+	if d.lastDrained.Load() == 0 {
+		t.Fatal("lastDrained not set after catching up")
+	}
+}
+
+// TestDrainCycleContinuesOnFullBatch verifies a periodic cycle keeps inserting
+// while batches are full, so a backlog drains without waiting a flush delay per
+// batch.
+func TestDrainCycleContinuesOnFullBatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	w := &walStore{client: newMemWALClient(), key: "wal"}
+	fillWAL(t, w, 10)
+
+	var sizes []int
+
+	d := newTestDrainer(w, func(_ context.Context, entries []walEntry) error {
+		sizes = append(sizes, len(entries))
+
+		return nil
+	}, 3)
+
+	if trimmed, err := d.drainCycle(ctx, false); err != nil || trimmed != 10 {
+		t.Fatalf("drainCycle = %d, %v, want 10, nil", trimmed, err)
+	}
+
+	if len(sizes) != 4 || sizes[3] != 1 {
+		t.Fatalf("insert sizes = %v, want [3 3 3 1]", sizes)
+	}
+
+	if n, _ := w.Len(ctx); n != 0 {
+		t.Fatalf("WAL length = %d, want 0", n)
+	}
 }
 
 // TestFinalDrainReleasesLease verifies the lease is free after finalDrain, so a

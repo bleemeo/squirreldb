@@ -57,7 +57,7 @@ type DrainerStatus struct {
 	// ClickHouse). Exactly one node of the cluster should be the leader.
 	Leader            bool    `json:"leader"`
 	FlushDelaySeconds float64 `json:"flush_delay_seconds"`
-	// LastDrain is when this node last emptied the WAL, nil if it never did.
+	// LastDrain is when this node last caught up with the WAL, nil if it never did.
 	LastDrain   *time.Time `json:"last_drain"`
 	LastError   string     `json:"last_error,omitempty"`
 	LastErrorAt *time.Time `json:"last_error_at,omitempty"`
@@ -124,7 +124,7 @@ func (c *ClickHouseTSDB) WALStatus(ctx context.Context) (WALStatus, types.Compon
 
 		stale := drainerStaleFactor * c.drainer.flushDelay
 		if ds.leader && !ds.lastDrained.IsZero() && time.Since(ds.lastDrained) > stale {
-			reason := fmt.Sprintf("this node is the WAL drainer but did not empty the WAL for %s",
+			reason := fmt.Sprintf("this node is the WAL drainer but did not catch up with the WAL for %s",
 				time.Since(ds.lastDrained).Truncate(time.Second))
 			if ds.lastErr != "" {
 				reason += " (last error: " + ds.lastErr + ")"
