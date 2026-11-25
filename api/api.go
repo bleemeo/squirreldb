@@ -238,7 +238,6 @@ func NewPrometheus(
 	rwEnabled, otlpEnabled := false, true
 
 	otlpDeltaToCumulative := false
-	ctZeroIngestionEnabled := false
 
 	var appendableV2 storage.AppendableV2
 	if appendable != nil {
@@ -248,7 +247,6 @@ func NewPrometheus(
 	api := v1.NewAPI(
 		queryEngine,
 		queryable,
-		appendable,
 		appendableV2,
 		mockExemplarQueryable{},
 		scrapePoolRetrieverFunc,
@@ -282,7 +280,6 @@ func NewPrometheus(
 		otlpEnabled,
 		otlpDeltaToCumulative,
 		false, // otlpNativeDeltaIngestion
-		ctZeroIngestionEnabled,
 		time.Duration(time.Duration(5).Minutes()), // lookbackDelta
 		false,               // enableTypeAndUnitLabels
 		false,               // appendMetadata
@@ -290,6 +287,8 @@ func NewPrometheus(
 		nil,                 // featureRegistry
 		v1.OpenAPIOptions{}, // openAPIOptions
 		nil,                 // promqlParser
+		false,               // enableQueryCost
+		0,                   // queryTimeoutFlag, only used with enableQueryCost
 	)
 
 	if appendable != nil {

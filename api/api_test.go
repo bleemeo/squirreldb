@@ -510,7 +510,9 @@ func TestWriteHandler(t *testing.T) {
 			})
 
 			sLogger := slog.New(slog.NewTextHandler(logger.TestWriter(t), nil))
-			writeHandler := remote.NewWriteHandler(sLogger, reg, requestScopedStore, allowedProtoMsgs, false, false, false)
+			writeHandler := remote.NewWriteHandler(
+				sLogger, reg, newAppendableV2(requestScopedStore), allowedProtoMsgs, false, false,
+			)
 
 			now := time.Now()
 			wr := &prompb.WriteRequest{
