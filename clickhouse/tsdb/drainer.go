@@ -18,6 +18,7 @@ package tsdb
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,10 +26,47 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// drainPollInterval is how often a node re-checks the drainer lease and the WAL
-// length. It also bounds the lease-refresh cadence, so it must be well below the
-// lease TTL.
-const drainPollInterval = time.Second
+const (
+	// drainPollInterval is how often a node re-checks the drainer lease and the WAL
+	// length. It also bounds the lease-refresh cadence, so it must be well below the
+	// lease TTL.
+	drainPollInterval = time.Second
+
+	// drainMaxRetryBackoff caps the delay between drain attempts after consecutive
+	// failures (see drainRetryBackoff). Every attempt reads and decodes up to
+	// maxPoints entries from the WAL before the ClickHouse write can fail, so
+	// retrying a large backlog every poll while ClickHouse is failing burns a lot
+	// of CPU (on both SquirrelDB and Redis) for nothing.
+	drainMaxRetryBackoff = 30 * time.Second
+)
+
+// errClickHouseUnreachable is recorded for the status page while the drain is
+// paused because no ClickHouse host is reachable.
+var errClickHouseUnreachable = errors.New("no reachable ClickHouse host, WAL drain paused")
+
+// drainPausedErrMsg is the noteError message of the pause (see clearPauseError).
+const drainPausedErrMsg = "drain WAL"
+
+// drainRetryBackoff returns how long to wait before the next drain attempt after
+// the given number of consecutive failed attempts: drainPollInterval doubled on
+// each failure, capped at drainMaxRetryBackoff.
+func drainRetryBackoff(failures int) time.Duration {
+	if failures <= 0 {
+		return 0
+	}
+
+	backoff := drainPollInterval
+
+	for range failures - 1 {
+		backoff *= 2
+
+		if backoff >= drainMaxRetryBackoff {
+			return drainMaxRetryBackoff
+		}
+	}
+
+	return backoff
+}
 
 // walDrainer is the single cluster-wide loop that writes the Redis WAL to
 // ClickHouse. Every node runs one, but only the lease holder ("leader") drains;
@@ -46,6 +84,19 @@ type walDrainer struct {
 	// write persists a batch of WAL entries to ClickHouse (registers series +
 	// inserts points). Injected so the loop stays backend-agnostic.
 	write func(ctx context.Context, entries []walEntry) error
+
+	// reachable reports whether ClickHouse currently has a reachable host (from the
+	// routing health monitor, so it is cheap). While it returns false the leader
+	// skips draining entirely instead of reading the WAL only to fail the write.
+	// New always sets it (from Conn); nil, in unit tests only, means always
+	// reachable.
+	reachable func() bool
+	// ready reports whether ClickHouse currently has a ready host (reachable, with
+	// every expected table, not lagging). When it turns true again, the failure the
+	// drainer was backing off from (e.g. a missing table) is likely fixed, so it
+	// retries right away. New always sets it (from Conn); nil, in unit tests only,
+	// means always ready.
+	ready func() bool
 
 	metrics *metrics
 	logger  zerolog.Logger
@@ -90,6 +141,18 @@ func (d *walDrainer) noteError(msg string, err error) {
 	d.lastErrAt = time.Now()
 }
 
+// clearPauseError drops the "WAL drain paused" error once the drain resumes, so
+// the status page doesn't keep reporting a pause that is over. Other errors are
+// kept.
+func (d *walDrainer) clearPauseError() {
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
+
+	if d.lastErr == drainPausedErrMsg+": "+errClickHouseUnreachable.Error() {
+		d.lastErr, d.lastErrAt = "", time.Time{}
+	}
+}
+
 // run is the drainer loop. It returns when ctx is done, releasing the lease if held
 // so another node can take over promptly.
 func (d *walDrainer) run(ctx context.Context) {
@@ -99,6 +162,24 @@ func (d *walDrainer) run(ctx context.Context) {
 	var (
 		leader    bool
 		lastDrain time.Time
+		// failures counts consecutive failed drain cycles; no drain is attempted
+		// before retryAt (see drainRetryBackoff).
+		failures int
+		retryAt  time.Time
+		// paused is true while draining is skipped because ClickHouse is unreachable.
+		paused bool
+		// wasReady is the ready state seen at the previous leader tick.
+		wasReady = true
+		// recoveryClearsBackoff tells whether the pending backoff may be dropped when
+		// ClickHouse recovers (a host reachable or ready again): true when the last
+		// failed drain ran while no host was ready (the outage explains it), or when
+		// ClickHouse looked healthy since that failure (the outage came later). It is
+		// false right after a failure on a healthy-looking ClickHouse: that failure
+		// can itself cause the outage (routing demotes the host on a connection error
+		// and re-probes it, often ready again within seconds), and dropping the
+		// backoff on that "recovery" would retry an overloaded ClickHouse every few
+		// seconds forever.
+		recoveryClearsBackoff = true
 	)
 
 	// The lease is NOT released here on exit: run only exits during Close, which
@@ -151,6 +232,49 @@ func (d *walDrainer) run(ctx context.Context) {
 			continue
 		}
 
+		reachable := d.reachable == nil || d.reachable()
+		ready := d.ready == nil || d.ready()
+
+		// ClickHouse recovered: a host is reachable again after a pause, or ready
+		// again (e.g. a missing table was restored). Retry now rather than waiting
+		// out a backoff of up to drainMaxRetryBackoff, unless the outage may have
+		// been caused by our own failed drain (see recoveryClearsBackoff). The
+		// failure count is kept, so a failure right after recovery still backs off.
+		if ((reachable && paused) || (ready && !wasReady)) && recoveryClearsBackoff {
+			retryAt = time.Time{}
+		}
+
+		wasReady = ready
+
+		// Don't drain while no ClickHouse host is reachable: the cycle would read and
+		// decode up to maxPoints entries from the WAL only to fail at the write.
+		if !reachable {
+			if !paused {
+				d.logger.Warn().Int64("wal_points", walLen).
+					Msg("no reachable ClickHouse host; pausing WAL drain until one is reachable again")
+				d.noteError(drainPausedErrMsg, errClickHouseUnreachable)
+			}
+
+			paused = true
+
+			continue
+		}
+
+		if paused {
+			d.logger.Info().Int64("wal_points", walLen).Msg("ClickHouse reachable again; resuming WAL drain")
+			d.clearPauseError()
+
+			paused = false
+		}
+
+		if ready {
+			recoveryClearsBackoff = true
+		}
+
+		if time.Now().Before(retryAt) {
+			continue
+		}
+
 		// Drain on the timer, or early once the WAL grows past the soft threshold.
 		// The timer check allows half a poll interval of slack: we only re-check
 		// every drainPollInterval, and lastDrain is recorded just after a drain (a
@@ -162,7 +286,32 @@ func (d *walDrainer) run(ctx context.Context) {
 			continue
 		}
 
-		d.drainCycle(ctx, false)
+		trimmed, err := d.drainCycle(ctx, false)
+		if ctx.Err() != nil {
+			return // shutting down (not a drain failure): Close runs finalDrain next
+		}
+
+		if err != nil {
+			// If a host was ready when this drain started, the outage that may follow
+			// can be caused by this very failure (see recoveryClearsBackoff).
+			recoveryClearsBackoff = !ready
+
+			if trimmed > 0 {
+				// ClickHouse accepted part of the backlog before this error, so it is
+				// working: restart the backoff instead of escalating it, or a large
+				// backlog with occasional insert errors would drain only every 30s.
+				failures = 0
+			}
+
+			failures++
+			backoff := drainRetryBackoff(failures)
+			retryAt = time.Now().Add(backoff)
+
+			d.logger.Debug().Int("consecutive_failures", failures).Dur("retry_in", backoff).
+				Msg("WAL drain failed, backing off")
+		} else {
+			failures, retryAt = 0, time.Time{}
+		}
 
 		lastDrain = time.Now()
 	}
@@ -176,10 +325,21 @@ func (d *walDrainer) run(ctx context.Context) {
 // iteration so a long backlog drain doesn't let it lapse, and fences the trim on
 // still holding the lease so a lost-leadership mid-insert never trims
 // not-yet-persisted entries.
-func (d *walDrainer) drainCycle(ctx context.Context, untilEmpty bool) {
+//
+// It returns how many entries it wrote and trimmed, and the error that stopped it
+// early (peek, write or trim failure, or ctx), so the caller can back off before
+// retrying. Losing the lease is not an error.
+func (d *walDrainer) drainCycle(ctx context.Context, untilEmpty bool) (int, error) {
+	trimmed := 0
+
 	for ctx.Err() == nil {
-		if held, err := d.wal.client.LeaseAcquire(ctx, d.leaseKey, d.owner, d.leaseTTL); err != nil || !held {
-			return
+		held, err := d.wal.client.LeaseAcquire(ctx, d.leaseKey, d.owner, d.leaseTTL)
+		if err != nil {
+			return trimmed, err
+		}
+
+		if !held {
+			return trimmed, nil // not (or no longer) the leader: nothing failed on our side
 		}
 
 		entries, err := d.wal.Peek(ctx, d.maxPoints)
@@ -187,20 +347,20 @@ func (d *walDrainer) drainCycle(ctx context.Context, untilEmpty bool) {
 			d.logger.Warn().Err(err).Msg("peek WAL")
 			d.noteError("peek WAL", err)
 
-			return
+			return trimmed, err
 		}
 
 		if len(entries) == 0 {
 			d.lastDrained.Store(time.Now().UnixNano())
 
-			return // WAL drained
+			return trimmed, nil // WAL drained
 		}
 
 		if err := d.write(ctx, entries); err != nil {
 			d.logger.Warn().Err(err).Msg("write WAL batch to ClickHouse")
 			d.noteError("write WAL batch to ClickHouse", err)
 
-			return // leave the entries in the WAL, retry next cycle
+			return trimmed, err // leave the entries in the WAL, retry after a backoff
 		}
 
 		// Fence: only trim if we still hold the lease. LeaseHeld (not LeaseAcquire)
@@ -210,25 +370,30 @@ func (d *walDrainer) drainCycle(ctx context.Context, untilEmpty bool) {
 		// also refreshes the TTL, closing the window between this check and the Trim.
 		// On a lost lease we skip the trim and let the new leader re-drain — duplicate
 		// rows are deduplicated on read.
-		if held, err := d.wal.client.LeaseHeld(ctx, d.leaseKey, d.owner, d.leaseTTL); err != nil || !held {
-			d.logger.Warn().Msg("lost drainer lease during insert; skipping trim (entries will be re-drained)")
+		held, err = d.wal.client.LeaseHeld(ctx, d.leaseKey, d.owner, d.leaseTTL)
+		if err != nil || !held {
+			d.logger.Warn().Err(err).Msg("lost drainer lease during insert; skipping trim (entries will be re-drained)")
 
-			return
+			return trimmed, err // nil when the lease was lost: not a failure, no backoff
 		}
 
 		if err := d.wal.Trim(ctx, len(entries)); err != nil {
 			d.logger.Warn().Err(err).Msg("trim WAL")
 			d.noteError("trim WAL", err)
 
-			return
+			return trimmed, err
 		}
+
+		trimmed += len(entries)
 
 		if !untilEmpty && len(entries) < d.maxPoints {
 			d.lastDrained.Store(time.Now().UnixNano())
 
-			return // caught up; points appended since wait for the next cycle
+			return trimmed, nil // caught up; points appended since wait for the next cycle
 		}
 	}
+
+	return trimmed, ctx.Err()
 }
 
 // finalDrain flushes the WAL to ClickHouse during a clean shutdown, after the
@@ -255,7 +420,7 @@ func (d *walDrainer) finalDrain(ctx context.Context) {
 		d.logger.Info().Int64("points", before).Msg("draining ClickHouse WAL before shutdown")
 	}
 
-	d.drainCycle(ctx, true)
+	_, _ = d.drainCycle(ctx, true) // already logged; what remains is reported below
 
 	// Warn if anything remains (drain failed, lost/never held the lease, or the
 	// shutdown deadline hit) — with the in-memory WAL those points are now lost.
