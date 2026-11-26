@@ -48,23 +48,12 @@ func (tt *SquirrelDBTestTools) DropTemporaryStore(ctx context.Context, forceNonT
 	defer wrappedClient.Close()
 
 	err := wrappedClient.ForEachMaster(ctx, func(ctx context.Context, client *redis.Client) error {
-		scan := client.Scan(ctx, 0, prefix+"*", 100)
-		it := scan.Iterator()
+		it := client.Scan(ctx, 0, prefix+"*", 100).Iterator()
 		keys := make([]string, 0, 100)
 
-		for {
-			keys = keys[:0]
-
-			for it.Next(ctx) {
-				keys = append(keys, it.Val())
-
-				if len(keys) >= 100 {
-					break
-				}
-			}
-
+		deleteKeys := func() error {
 			if len(keys) == 0 {
-				break
+				return nil
 			}
 
 			pipeline := client.Pipeline()
@@ -73,10 +62,27 @@ func (tt *SquirrelDBTestTools) DropTemporaryStore(ctx context.Context, forceNonT
 				pipeline.Del(ctx, k)
 			}
 
-			_, err := pipeline.Exec(ctx)
-			if err != nil {
+			keys = keys[:0]
+
+			if _, err := pipeline.Exec(ctx); err != nil {
 				return fmt.Errorf("del failed: %w", err)
 			}
+
+			return nil
+		}
+
+		for key := range it.Vals(ctx) {
+			keys = append(keys, key)
+
+			if len(keys) >= 100 {
+				if err := deleteKeys(); err != nil {
+					return err
+				}
+			}
+		}
+
+		if err := deleteKeys(); err != nil {
+			return err
 		}
 
 		if err := it.Err(); err != nil {

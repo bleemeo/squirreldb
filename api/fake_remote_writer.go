@@ -56,8 +56,8 @@ func setRemoteWriteHandler(
 	store := &backdatingWriteStore{
 		backdateOffset: backdateOffset,
 		promHandler: &writeHandler{
-			logger:     logger,
-			appendable: appendable,
+			logger:       logger,
+			appendableV2: newAppendableV2(appendable),
 			samplesWithInvalidLabelsTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 				Namespace: "prometheus",
 				Subsystem: "api",
@@ -90,8 +90,8 @@ func setRemoteWriteHandler(
 // used to call its private methods.
 // It must be updated each time it is modified on the Prometheus side.
 type writeHandler struct {
-	logger     *slog.Logger
-	appendable storage.Appendable
+	logger       *slog.Logger
+	appendableV2 storage.AppendableV2
 
 	samplesWithInvalidLabelsTotal  prometheus.Counter
 	samplesAppendedWithoutMetadata prometheus.Counter

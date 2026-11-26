@@ -19,6 +19,7 @@ package api
 import (
 	"context"
 
+	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -56,6 +57,15 @@ func (app appenderV2) Append(
 	}
 
 	return app.inner.Append(ref, l, t, v)
+}
+
+// AppendExemplars is required by the remote write handler; the exemplars are dropped.
+func (app appenderV2) AppendExemplars(
+	ref storage.SeriesRef,
+	_ labels.Labels,
+	_ []exemplar.Exemplar,
+) (storage.SeriesRef, error) {
+	return ref, nil
 }
 
 func (app appenderV2) Commit() error {
